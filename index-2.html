@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Store round</title>
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#eef1ee;--card:#fff;--ink:#17231d;--red:#b5121b;--line:#aab5ad}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111a15;--card:#1b2720;--ink:#e8eee9;--red:#ff8a80;--line:#4b5c51}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 Overpass,system-ui,sans-serif}
+main{max-width:36rem;margin:auto;padding:1rem}
+h1{font-weight:800;color:var(--red);margin:.5rem 0}
+label{display:block;font-weight:600;margin-top:.8rem}
+input,textarea,select,button{font:inherit;color:inherit;width:100%;padding:.6rem;border:1px solid var(--line);border-radius:4px;background:var(--card)}
+button{margin-top:1rem;background:var(--red);color:var(--bg);font-weight:800;border:0;cursor:pointer}
+button:disabled{opacity:.5}
+.sign{display:block;background:var(--card);border:3px solid var(--red);border-radius:8px;padding:.8rem;margin-top:.8rem;color:var(--red);text-decoration:none;font-weight:800}
+.sign small{display:block;color:var(--ink);font-weight:400}
+.warn{color:var(--red);font-weight:600}
+li{margin-bottom:.3rem}
+.row{display:flex;gap:.5rem}
+.item{display:flex;gap:.6rem;align-items:center;border-bottom:1px solid var(--line);padding:.4rem 0}
+.item label{display:flex;gap:.6rem;align-items:center;flex:1;margin:0}
+.item input{width:1.3rem;height:1.3rem;flex:none}
+.item button{width:auto;margin:0;padding:.2rem .6rem}
+.item small{display:block;font-weight:400}
+summary{margin-top:1rem;font-weight:600;cursor:pointer}
+</style>
+</head>
+<body>
+<main>
+<h1>Store round</h1>
+<h2>My stores</h2>
+<div class="row"><button type="button" id="all">Tick all</button><button type="button" id="none">Untick all</button></div>
+<div id="list"></div>
+<details id="addbox"><summary>Add or back up stores</summary>
+<label for="stores">One per line: name | address</label>
+<textarea id="stores" rows="6" placeholder="Dirk Bergweg | Bergweg 1, Rotterdam"></textarea>
+<button type="button" id="add">Save to my stores</button>
+<div id="msg" aria-live="polite"></div>
+<button type="button" id="export">Download backup</button>
+<label for="import">Restore a backup</label>
+<input id="import" type="file" accept=".json">
+</details>
+<label for="start">Start (optional)</label>
+<input id="start" placeholder="Address or saved store name" list="names">
+<label for="end">End (optional)</label>
+<input id="end" placeholder="Same as start for a round trip" list="names">
+<label for="wp">Stops between the start and end of each link</label>
+<select id="wp"><option value="9">9 (Google Maps app)</option><option value="3">3 (mobile browser)</option></select>
+<label for="visit">Minutes per store</label>
+<input id="visit" type="number" min="0" value="0">
+<label for="key">openrouteservice API key (saved on this device)</label>
+<input id="key" type="password" autocomplete="off">
+<button id="go">Plan route</button>
+<datalist id="names"></datalist>
+<div id="out" aria-live="polite"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id), fields=['stores','start','end','wp','visit','key'];
+let saved={};
+try{saved=JSON.parse(localStorage.getItem('round'))||{}}catch(e){}
+fields.forEach(f=>{if(saved[f]!=null)$(f).value=saved[f]});
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const brands=/^\s*(ah to go|ah xl|ah|albert heijn|jumbo|dirk|spar express|spar city|spar|lidl|aldi|plus|coop|vomar|hoogvliet|dekamarkt|deka|gall ?(&|en)? ?gall|gall|ekoplaza|picnic)\b[\s,:-]*/i;
+
+async function geocode(text){
+  const c=text.match(/^\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)\s*$/);
+  if(c)return{input:text,name:text.trim(),lat:+c[1],lon:+c[2],warn:false};
+  let q=text; while(brands.test(q))q=q.replace(brands,'');
+  q=q||text;
+  const r=await fetch('https://api.pdok.nl/bzk/locatieserver/search/v3_1/free?rows=1&fq=type:(adres OR weg OR postcode)&q='+encodeURIComponent(q));
+  if(!r.ok)throw Error('Address lookup failed ('+r.status+').');
+  const d=(await r.json()).response.docs[0];
+  if(!d)throw Error('No address found for "'+text+'". Add street, number and city, or enter "lat, lon".');
+  const [lon,lat]=d.centroide_ll.match(/-?[\d.]+/g).map(Number);
+  const nr=q.match(/\s(\d+)/);
+  const warn=d.type!=='adres'||!nr||!new RegExp('\\s'+nr[1]+'(?!\\d)').test(d.weergavenaam);
+  return{input:text,name:d.weergavenaam,lat,lon,warn};
+}
+
+let lib=[];
+try{lib=JSON.parse(localStorage.getItem('storelist'))||[]}catch(e){}
+const persist=()=>{try{localStorage.setItem('storelist',JSON.stringify(lib))}catch(e){$('msg').textContent='Could not save on this device.'}};
+function render(){
+  lib.sort((a,b)=>a.name.localeCompare(b.name));
+  $('list').innerHTML=lib.map((x,i)=>`<div class="item"><label><input type="checkbox" data-i="${i}" ${x.on?'checked':''}><span>${esc(x.name)}<small${x.warn?' class="warn"':''}>${x.warn?'Check: ':''}${esc(x.match)}</small></span></label><button type="button" data-del="${i}" aria-label="Delete ${esc(x.name)}">×</button></div>`).join('')||'<p>No saved stores yet. Add them below.</p>';
+  $('names').innerHTML=lib.map(x=>`<option value="${esc(x.name)}">`).join('');
+}
+$('list').onchange=ev=>{lib[ev.target.dataset.i].on=ev.target.checked;persist()};
+$('list').onclick=ev=>{const i=ev.target.dataset.del;if(i!=null&&confirm('Delete '+lib[i].name+'?')){lib.splice(i,1);persist();render()}};
+const tick=on=>{lib.forEach(x=>x.on=on);persist();render()};
+$('all').onclick=()=>tick(true);$('none').onclick=()=>tick(false);
+const put=x=>{const i=lib.findIndex(y=>y.name.toLowerCase()===x.name.toLowerCase());i<0?lib.push(x):lib[i]=x};
+$('add').onclick=async()=>{
+  const failed=[];let n=0;$('add').disabled=true;
+  for(const line of $('stores').value.split('\n').map(l=>l.trim()).filter(Boolean)){
+    const [name,...rest]=line.split('|').map(t=>t.trim());
+    try{const p=await geocode(rest.join(' ')||name);
+      put({name:name||p.name,match:p.name,lat:p.lat,lon:p.lon,warn:p.warn,on:true});n++;persist();
+    }catch(e){failed.push(line)}
+  }
+  $('stores').value=failed.join('\n');
+  $('msg').textContent=`Saved ${n} stores.`+(failed.length?' The lines left in the box were not found.':'');
+  $('add').disabled=false;render();
+};
+$('export').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lib,null,1)],{type:'application/json'}));a.download='stores.json';a.click()};
+$('import').onchange=async ev=>{
+  try{const d=JSON.parse(await ev.target.files[0].text());
+    if(!d.every(x=>x.name&&x.match&&isFinite(x.lat)&&isFinite(x.lon)))throw 0;
+    d.forEach(put);persist();render();$('msg').textContent='Backup restored.';
+  }catch(e){$('msg').textContent='That file is not a store backup.'}
+  ev.target.value='';
+};
+render();
+if(!lib.length)$('addbox').open=true;
+
+async function matrix(pts,key){
+  const r=await fetch('https://api.heigit.org/openrouteservice/v2/matrix/cycling-regular',{method:'POST',
+    headers:{Authorization:key,'Content-Type':'application/json'},
+    body:JSON.stringify({locations:pts.map(p=>[p.lon,p.lat]),metrics:['duration','distance']})});
+  if(!r.ok)throw Error('Cycling times request failed ('+r.status+'). Check your API key and daily limit.');
+  const m=await r.json();
+  if(m.durations.flat().includes(null))throw Error('One location cannot be reached by bike. Check the addresses.');
+  return m;
+}
+
+// Best order of the free stops, with optional fixed first and last point
+function solve(T,free,s,e){
+  const cost=o=>{const p=[...(s!=null?[s]:[]),...o,...(e!=null?[e]:[])];let t=0;for(let i=1;i<p.length;i++)t+=T[p[i-1]][p[i]];return t};
+  const improve=o=>{let best=cost(o),again=true;
+    const attempt=n=>{const c=cost(n);if(c<best-.01){o=n;best=c;again=true}};
+    while(again){again=false;
+      for(let i=0;i<o.length;i++)for(let j=i+1;j<o.length;j++)
+        attempt([...o.slice(0,i),...o.slice(i,j+1).reverse(),...o.slice(j+1)]);
+      for(let len=1;len<=3;len++)for(let i=0;i+len<=o.length;i++)for(let j=0;j<=o.length-len;j++){
+        const rest=o.slice(),seg=rest.splice(i,len);rest.splice(j,0,...seg);attempt(rest);}
+    }
+    return[o,best]};
+  const greedy=first=>{const left=new Set(free),o=[];let cur=first;
+    if(cur!=null&&left.delete(cur))o.push(cur);
+    while(left.size){let n=null;for(const x of left)if(n==null||cur==null||T[cur][x]<T[cur][n])n=x;o.push(n);left.delete(n);cur=n}
+    return o};
+  let [best,bc]=improve(greedy(s));
+  const t0=Date.now();let k=0;
+  while(free.length>3&&Date.now()-t0<2500){
+    let o;
+    if(k<free.length&&s==null)o=greedy(free[k]);
+    else{const c=[1,2,3].map(()=>1+Math.floor(Math.random()*(best.length-1))).sort((a,b)=>a-b);
+      o=[...best.slice(0,c[0]),...best.slice(c[1],c[2]),...best.slice(c[0],c[1]),...best.slice(c[2])];}
+    k++;const [n,c]=improve(o);if(c<bc){best=n;bc=c}
+  }
+  return best;
+}
+
+function mapsUrl(p){
+  const q=x=>encodeURIComponent(x.name);
+  return 'https://www.google.com/maps/dir/?api=1&travelmode=bicycling&origin='+q(p[0])+'&destination='+q(p[p.length-1])+
+    (p.length>2?'&waypoints='+p.slice(1,-1).map(q).join('%7C'):'');
+}
+
+async function plan(){
+  const out=$('out'),btn=$('go');
+  const data=Object.fromEntries(fields.map(f=>[f,$(f).value]));
+  try{localStorage.setItem('round',JSON.stringify(data))}catch(e){}
+  btn.disabled=true;
+  const say=t=>out.innerHTML='<p>'+t+'</p>';
+  try{
+    const chosen=lib.filter(x=>x.on);
+    if(!chosen.length)throw Error('Tick at least one store.');
+    if(!data.key.trim())throw Error('Enter your openrouteservice API key.');
+    say('Looking up addresses…');
+    const pts=[];
+    const near=(a,b)=>Math.hypot((a.lat-b.lat)*111000,(a.lon-b.lon)*68000)<30;
+    for(const x of chosen)pts.push({input:x.name,name:x.match,lat:x.lat,lon:x.lon,warn:x.warn,store:true});
+    const fixed=async text=>{
+      if(!text.trim())return null;
+      const t=text.trim(),x=lib.find(y=>y.name.toLowerCase()===t.toLowerCase());
+      const p=x?{input:x.name,name:x.match,lat:x.lat,lon:x.lon,warn:x.warn}:await geocode(t),i=pts.findIndex(x=>near(x,p));
+      if(i>=0)return i;
+      p.store=false;return pts.push(p)-1};
+    const s=await fixed(data.start),e=await fixed(data.end);
+    if(pts.length>59)throw Error('The maximum is 59 locations, including start and end.');
+    if(pts.length<2&&!(s!=null&&s===e))throw Error('Add at least two locations.');
+    say('Getting cycling times…');
+    const m=await matrix(pts,data.key.trim());
+    say('Finding the fastest order…');
+    await new Promise(r=>setTimeout(r,50));
+    const free=pts.map((p,i)=>i).filter(i=>i!==s&&i!==e);
+    const order=[...(s!=null?[s]:[]),...solve(m.durations,free,s,e),...(e!=null?[e]:[])];
+    const size=+data.wp+1, hops=order.length-1, n=Math.max(1,Math.ceil(hops/size));
+    const seen=new Set();let html='',totD=0,totT=0,from=0;
+    for(let k=0;k<n;k++){
+      const to=Math.round(hops*(k+1)/n),ids=order.slice(from,to+1);
+      let d=0,t=0,count=0;
+      for(let i=1;i<ids.length;i++){d+=m.distances[ids[i-1]][ids[i]];t+=m.durations[ids[i-1]][ids[i]]}
+      for(const i of ids)if(pts[i].store&&!seen.has(i)){seen.add(i);count++}
+      totD+=d;totT+=t;from=to;
+      html+=`<a class="sign" target="_blank" rel="noopener" href="${mapsUrl(ids.map(i=>pts[i]))}">Route ${k+1}<small>${count} stores, ${(d/1000).toFixed(1)} km, ${Math.round(t/60+count*data.visit)} min</small></a>`;
+    }
+    const warns=pts.filter(p=>p.warn);
+    out.innerHTML=(warns.length?'<p class="warn">Check these matches before you ride:</p><ul>'+warns.map(p=>`<li>${esc(p.input)} became ${esc(p.name)}</li>`).join('')+'</ul>':'')+
+      `<p><strong>Total: ${seen.size} stores, ${(totD/1000).toFixed(1)} km, ${Math.round(totT/60+seen.size*data.visit)} min</strong></p>`+html+
+      '<h2>Visiting order</h2><ol>'+order.map(i=>`<li>${esc(pts[i].input)}<br><small>${esc(pts[i].name)}</small></li>`).join('')+'</ol>';
+  }catch(err){
+    out.innerHTML='<p class="warn">'+esc(err.message)+'</p>';
+  }
+  btn.disabled=false;
+}
+$('go').onclick=plan;
+</script>
+</body>
+</html>
